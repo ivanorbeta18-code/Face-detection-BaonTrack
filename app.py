@@ -8,9 +8,9 @@ Pages (after login):
   4. Face ID              — enroll / remove your face for login verification
   5. Live Face Detection  — live webcam stream with face detection (CS 315 Activity 7)
 
-Accounts are created with a face (username + webcam samples) and opened by
-face login. Older PIN accounts still work: PIN login, plus a face check as a
-second step if they enrolled a face. Everything is scoped per user_id.
+Creating an account needs a username, a password AND face samples (the face
+is mandatory at sign-up). After that, signing in is either/or: username +
+password, or the face alone. Everything is scoped per user_id.
 """
 
 from datetime import date
@@ -39,7 +39,6 @@ st.session_state.setdefault("username", None)
 st.session_state.setdefault("history_errors", None)
 st.session_state.setdefault("quick_entry_prefill", None)
 st.session_state.setdefault("quick_entry_error", None)
-st.session_state.setdefault("face_pending", None)      # {"user_id", "username"} while waiting on the face step
 st.session_state.setdefault("face_attempts", 0)
 st.session_state.setdefault("login_notice", None)
 st.session_state.setdefault("enroll_cam_key", 0)       # bumping this resets the camera widget
@@ -169,50 +168,9 @@ def _show_face_preview(photo):
         pass  # preview is a nicety; the real checks run on Save / Verify
 
 
-def face_check_step():
-    """Second login step for users who enrolled a face."""
-    pending = st.session_state.face_pending
-    st.title("🔐 Face verification")
-    st.caption(f"Hi **{pending['username']}** — PIN accepted. One more step: look at the camera.")
-
-    photo = st.camera_input("Take a photo", key=f"login_cam_{st.session_state.face_attempts}")
-    verify_col, cancel_col = st.columns(2)
-    verify = verify_col.button("Verify", type="primary", disabled=photo is None, use_container_width=True)
-    if cancel_col.button("Cancel", use_container_width=True):
-        st.session_state.face_pending = None
-        st.session_state.face_attempts = 0
-        st.rerun()
-
-    if verify and photo is not None:
-        embedding, problem = _embedding_from_photo(photo)
-        if problem:
-            st.error(problem)  # no face / too small etc. — doesn't count as a failed attempt
-            return
-        ok, score = face.is_match(embedding, _stored_embeddings(pending["user_id"]))
-        if ok:
-            st.session_state.user_id = pending["user_id"]
-            st.session_state.username = pending["username"]
-            st.session_state.face_pending = None
-            st.session_state.face_attempts = 0
-            st.rerun()
-        else:
-            st.session_state.face_attempts += 1
-            if st.session_state.face_attempts >= MAX_FACE_ATTEMPTS:
-                st.session_state.face_pending = None
-                st.session_state.face_attempts = 0
-                st.session_state.login_notice = "Too many failed face checks. Log in again to retry."
-                st.rerun()
-            left = MAX_FACE_ATTEMPTS - st.session_state.face_attempts
-            st.error(f"Face didn't match (similarity {score:.2f}, needs {face.MATCH_THRESHOLD}). {left} tries left — retake the photo.")
-
-
 # ---------------------------------------------------------------------------
 # Login gate — nothing below this runs until user_id is set.
 # ---------------------------------------------------------------------------
-if st.session_state.user_id is None and st.session_state.face_pending:
-    face_check_step()
-    st.stop()
-
 def _log_in(user_id: int, username: str):
     st.session_state.user_id = user_id
     st.session_state.username = username
@@ -244,8 +202,10 @@ def face_login_tab():
 
 
 def face_register_tab():
-    st.write("Create your account with your face — no password to remember.")
+    st.write("Creating an account needs a **username, a password and your face**.")
     username = st.text_input("Choose a username", key="reg_username").strip()
+    password = st.text_input(f"Choose a password (at least {db.MIN_PASSWORD_LENGTH} characters)", type="password", key="reg_password")
+    confirm = st.text_input("Confirm password", type="password", key="reg_confirm")
     consent = st.checkbox(
         "I agree to store my face template (not the photo) for logging in. "
         "Biometric data is sensitive personal information under the Data Privacy Act of 2012.",
@@ -254,8 +214,14 @@ def face_register_tab():
     if st.session_state.reg_for != username:      # username edited -> start the samples over
         st.session_state.reg_samples = []
         st.session_state.reg_for = username
-    if not username or not consent:
-        st.info("Enter a username and tick the consent box to start.")
+    if not username or not password or not consent:
+        st.info("Enter a username and password, and tick the consent box, to start the face step.")
+        return
+    if len(password) < db.MIN_PASSWORD_LENGTH:
+        st.warning(f"Password needs at least {db.MIN_PASSWORD_LENGTH} characters.")
+        return
+    if password != confirm:
+        st.warning("Passwords don't match.")
         return
     if db.username_taken(conn, username):
         st.error("That username is already taken.")
@@ -293,7 +259,7 @@ def face_register_tab():
     samples.append(face.embedding_to_bytes(embedding))
     st.session_state.reg_cam_key += 1
     if len(samples) >= REGISTER_SAMPLES:
-        user_id = db.create_face_user(conn, username, samples)
+        user_id = db.create_face_user(conn, username, samples, password)
         if user_id:
             _log_in(user_id, username)
         else:
@@ -303,39 +269,33 @@ def face_register_tab():
         st.rerun()
 
 
-def pin_login_tab():
-    st.caption("For accounts created before face login. If you enrolled a face, you'll get a face check after your PIN.")
+def password_login_tab():
+    st.caption("Sign in with your username and password — no camera needed.")
     with st.form("login_form"):
         username = st.text_input("Username")
-        pin = st.text_input("PIN", type="password")
+        password = st.text_input("Password", type="password")
         if st.form_submit_button("Log In", use_container_width=True):
-            user_id = db.verify_user(conn, username, pin)
-            if user_id and db.count_face_embeddings(conn, user_id) > 0:
-                # PIN is right, but this user turned on face verification:
-                # hold off on logging in until the face step passes.
-                st.session_state.face_pending = {"user_id": user_id, "username": username.strip()}
-                st.session_state.face_attempts = 0
-                st.rerun()
-            elif user_id:
+            user_id = db.verify_user(conn, username, password)
+            if user_id:
                 _log_in(user_id, username.strip())
             else:
-                st.error("Wrong username or PIN.")
+                st.error("Wrong username or password.")
 
 
 if st.session_state.user_id is None:
     st.title("💸 BaonTrack")
-    st.caption("Your face is your login.")
+    st.caption("Sign in with your face, or with your username and password.")
     if st.session_state.login_notice:
         st.warning(st.session_state.login_notice)
         st.session_state.login_notice = None
 
-    face_tab, register_tab, pin_tab = st.tabs(["🙂 Face Login", "✨ Create Account", "🔑 PIN Login"])
+    face_tab, register_tab, pin_tab = st.tabs(["🙂 Face Login", "✨ Create Account", "🔑 Password Login"])
     with face_tab:
         face_login_tab()
     with register_tab:
         face_register_tab()
     with pin_tab:
-        pin_login_tab()
+        password_login_tab()
 
     st.stop()  # don't render anything below until logged in
 
@@ -605,11 +565,11 @@ elif page == "Face ID":
     face_only = db.is_face_only(conn, user_id)
 
     if n_samples and face_only:
-        st.success(f"Your account signs in with your face — {n_samples} sample(s) enrolled. Add more below if matching is unreliable.")
+        st.success(f"Face login is ON — {n_samples} sample(s) enrolled. This account has no password yet (set one below).")
     elif n_samples:
-        st.success(f"Face verification is **ON** — {n_samples} sample(s) enrolled. You'll be asked for a face check after your PIN.")
+        st.success(f"Face login is **ON** — {n_samples} sample(s) enrolled. You can sign in with your face or with your username and password.")
     else:
-        st.info("Face verification is **OFF**. Enroll a few photos of yourself to turn it on.")
+        st.info("Face login is **OFF**. Enroll a few photos of yourself to sign in with your face.")
 
     if st.session_state.enroll_msg:
         st.success(st.session_state.enroll_msg)
@@ -645,7 +605,15 @@ elif page == "Face ID":
 
     if n_samples and face_only:
         st.divider()
-        st.caption("Face data can't be deleted on a face-only account — it's the only way in. (Add a PIN option in a future version.)")
+        st.caption("This account can only sign in with your face, so face data can't be deleted until you set a password.")
+        with st.form("set_password_form", clear_on_submit=True):
+            new_pw = st.text_input(f"New password (at least {db.MIN_PASSWORD_LENGTH} characters)", type="password")
+            if st.form_submit_button("Set password"):
+                if db.set_password(conn, user_id, new_pw):
+                    st.session_state.enroll_msg = "Password set. You can now sign in either way."
+                    st.rerun()
+                else:
+                    st.error(f"Password needs at least {db.MIN_PASSWORD_LENGTH} characters.")
     elif n_samples:
         st.divider()
         if n_samples < RECOMMENDED_FACE_SAMPLES:
