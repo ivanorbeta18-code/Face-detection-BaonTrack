@@ -19,7 +19,6 @@ import cv2
 import pandas as pd
 import streamlit as st
 
-import ai_entry
 import db
 import face
 
@@ -37,8 +36,6 @@ st.session_state.setdefault("pending_delete", None)
 st.session_state.setdefault("user_id", None)
 st.session_state.setdefault("username", None)
 st.session_state.setdefault("history_errors", None)
-st.session_state.setdefault("quick_entry_prefill", None)
-st.session_state.setdefault("quick_entry_error", None)
 st.session_state.setdefault("face_attempts", 0)
 st.session_state.setdefault("login_notice", None)
 st.session_state.setdefault("enroll_cam_key", 0)       # bumping this resets the camera widget
@@ -326,66 +323,20 @@ page = st.sidebar.radio("Go to", ["Log Transaction", "Dashboard", "History", "Fa
 if page == "Log Transaction":
     st.title("Log a Transaction")
 
-    # --- AI quick add: type it naturally, AI pre-fills the form below.
-    # This never saves anything by itself — it only fills in the same
-    # form a manual entry would use, so validation and the overdraft
-    # dialog still apply exactly as before.
-    with st.expander("✨ Quick add (type it naturally)", expanded=True):
-        quick_text = st.text_input(
-            "e.g. \"spent 45 on jeepney to school\" or \"received 1000 allowance\"",
-            key="quick_entry_text",
-            label_visibility="collapsed",
-            placeholder='e.g. "spent 45 on jeepney to school"',
-        )
-        if st.button("Parse", use_container_width=True) and quick_text.strip():
-            result = ai_entry.parse_quick_entry(quick_text, date.today())
-            if result is None:
-                st.session_state.quick_entry_error = (
-                    "Couldn't turn that into a transaction — try rephrasing, "
-                    "or just fill in the form below."
-                )
-                st.session_state.quick_entry_prefill = None
-            else:
-                st.session_state.quick_entry_error = None
-                st.session_state.quick_entry_prefill = result
-            st.rerun()
-
-        if st.session_state.quick_entry_error:
-            st.warning(st.session_state.quick_entry_error)
-        if st.session_state.quick_entry_prefill:
-            p = st.session_state.quick_entry_prefill
-            note_fragment = f' · "{p["note"]}"' if p["note"] else ""
-            st.caption(
-                f"Parsed as **{p['type']}** · {p['category']} · ₱{p['amount']:,.2f} · "
-                f"{p['date'].isoformat()}{note_fragment} "
-                "— check the form below and hit Save to confirm."
-            )
-
-    prefill = st.session_state.quick_entry_prefill
     type_options = ["expense", "income"]
-    default_type_index = type_options.index(prefill["type"]) if prefill else 0
 
-    txn_type = st.radio("Type", type_options, horizontal=True, index=default_type_index)
+    txn_type = st.radio("Type", type_options, horizontal=True)
     category_options = db.CATEGORIES[txn_type]
-    default_cat_index = (
-        category_options.index(prefill["category"])
-        if prefill and prefill["type"] == txn_type and prefill["category"] in category_options
-        else 0
-    )
-    category = st.selectbox("Category", category_options, index=default_cat_index)
+    category = st.selectbox("Category", category_options)
 
     with st.form("log_form", clear_on_submit=True):
         # value=None + placeholder means the field starts empty, not "0.00" —
-        # so typing a number doesn't require deleting anything first. A
-        # quick-add prefill (matching the current type) overrides that default.
-        prefill_amount = prefill["amount"] if prefill and prefill["type"] == txn_type else None
+        # so typing a number doesn't require deleting anything first.
         amount = st.number_input(
-            "Amount (₱)", min_value=0.0, step=5.0, format="%.2f", value=prefill_amount, placeholder="0.00"
+            "Amount (₱)", min_value=0.0, step=5.0, format="%.2f", value=None, placeholder="0.00"
         )
-        prefill_date = prefill["date"] if prefill and prefill["type"] == txn_type else date.today()
-        txn_date = st.date_input("Date", value=prefill_date, max_value=date.today())
-        prefill_note = prefill["note"] if prefill and prefill["type"] == txn_type else ""
-        note = st.text_input("Note (optional)", value=prefill_note)
+        txn_date = st.date_input("Date", value=date.today(), max_value=date.today())
+        note = st.text_input("Note (optional)")
         submitted = st.form_submit_button("Save", use_container_width=True)
 
         if submitted:
@@ -395,7 +346,6 @@ if page == "Log Transaction":
             else:
                 current_balance = db.get_balance(conn, user_id)
                 resulting_balance = current_balance - amount if txn_type == "expense" else current_balance + amount
-                st.session_state.quick_entry_prefill = None  # consumed either way
 
                 if txn_type == "expense" and resulting_balance < 0:
                     # Don't save yet — the dialog above asks for confirmation.
