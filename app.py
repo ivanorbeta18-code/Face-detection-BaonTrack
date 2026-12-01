@@ -8,11 +8,12 @@ Pages (after login):
   4. Face ID              — enroll / remove your face for login verification
   5. Live Face Detection  — live webcam stream with face detection (CS 315 Activity 7)
 
-Creating an account needs a username, a password AND face samples (the face
-is mandatory at sign-up). After that, signing in is either/or: username +
+Creating an account needs a username, a password AND a face that passes a
+liveness check (random head-turn challenge, so a photo can't be used). After that, signing in is either/or: username +
 password, or the face alone. Everything is scoped per user_id.
 """
 
+import time
 from datetime import date
 
 import cv2
@@ -21,6 +22,7 @@ import streamlit as st
 
 import db
 import face
+import liveness
 
 st.set_page_config(page_title="BaonTrack", page_icon="💸", layout="centered")
 
@@ -36,15 +38,8 @@ st.session_state.setdefault("pending_delete", None)
 st.session_state.setdefault("user_id", None)
 st.session_state.setdefault("username", None)
 st.session_state.setdefault("history_errors", None)
-st.session_state.setdefault("face_attempts", 0)
 st.session_state.setdefault("login_notice", None)
-st.session_state.setdefault("enroll_cam_key", 0)       # bumping this resets the camera widget
 st.session_state.setdefault("enroll_msg", None)
-st.session_state.setdefault("reg_samples", [])         # embedding bytes collected during face sign-up
-st.session_state.setdefault("reg_for", "")             # username those samples belong to
-st.session_state.setdefault("reg_cam_key", 0)
-st.session_state.setdefault("flogin_cam_key", 0)
-REGISTER_SAMPLES = 3
 
 MAX_FACE_ATTEMPTS = 5
 MAX_FACE_SAMPLES = 5
@@ -140,29 +135,78 @@ def delete_dialog():
         st.rerun()
 
 
-def _embedding_from_photo(photo):
-    """camera_input photo -> (embedding, problem). Never raises: model download
-    or decode problems come back as a message the UI can show."""
-    try:
-        return face.get_embedding(face.decode_image(photo.getvalue()))
-    except Exception as e:
-        return None, f"Face models couldn't load ({type(e).__name__}). Check your internet connection and try again."
-
-
 def _stored_embeddings(user_id: int):
     return [face.embedding_from_bytes(b) for b in db.get_face_embeddings(conn, user_id)]
 
 
-def _show_face_preview(photo):
-    """Shows the captured photo with the detected face boxed, so the user can
-    see what the detector sees before saving/verifying."""
+def _new_liveness_attempt(prefix: str):
+    """Throw away the current attempt so the next render starts a fresh challenge."""
+    st.session_state[f"{prefix}_live_n"] = st.session_state.get(f"{prefix}_live_n", 0) + 1
+
+
+def _fail_attempt(prefix: str, message: str):
+    """Show why the attempt didn't lead to a login/enrollment, then restart the
+    challenge. The message survives the rerun so the user actually sees it."""
+    st.session_state[f"{prefix}_notice"] = message
+    _new_liveness_attempt(prefix)
+    st.rerun()
+
+
+def liveness_capture(prefix: str):
+    """Live camera + random head-turn challenge. Returns a list of face
+    embeddings (numpy) once the person passes, otherwise None.
+
+    Shows a START button; once the stream is running this function polls the
+    LivenessSession (fed frame by frame from the video callback) until it passes
+    or fails. `prefix` keeps the three places that use it (face login, sign-up,
+    Face ID enrollment) from sharing state."""
     try:
-        img = face.decode_image(photo.getvalue())
-        faces = face.detect_faces(img)
-        face.draw_faces(img, faces)
-        st.image(img[:, :, ::-1], caption=f"{len(faces)} face(s) detected", use_container_width=True)
-    except Exception:
-        pass  # preview is a nicety; the real checks run on Save / Verify
+        import av
+        from streamlit_webrtc import webrtc_streamer
+    except ImportError:
+        st.error("The liveness check needs `streamlit-webrtc` and `av`. Run: `pip install streamlit-webrtc av`")
+        return None
+
+    n = st.session_state.setdefault(f"{prefix}_live_n", 0)
+    sess_key = f"{prefix}_live_session_{n}"
+    if sess_key not in st.session_state:
+        st.session_state[sess_key] = liveness.LivenessSession()
+    session = st.session_state[sess_key]
+
+    def on_frame(frame):
+        out = session.process(frame.to_ndarray(format="bgr24"))
+        return av.VideoFrame.from_ndarray(out, format="bgr24")
+
+    notice = st.session_state.get(f"{prefix}_notice")
+    if notice:
+        st.error(notice)
+    st.caption("Click **START**, allow the camera, then follow the instructions on the video. "
+               "You'll be asked to turn your head — this proves you're a real person, not a photo.")
+    ctx = webrtc_streamer(
+        key=f"{prefix}-live-{n}",
+        video_frame_callback=on_frame,
+        rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+        media_stream_constraints={"video": {"width": 640, "height": 480}, "audio": False},
+        async_processing=True,
+    )
+    status = st.empty()
+    while ctx.state.playing:
+        snap = session.snapshot()
+        if snap["phase"] == "passed":
+            st.session_state.pop(f"{prefix}_notice", None)
+            return snap["embeddings"]
+        if snap["phase"] == "failed":
+            break
+        status.info(snap["message"])
+        time.sleep(0.15)
+
+    snap = session.snapshot()
+    if snap["phase"] == "failed":
+        status.error(snap["message"])
+        if st.button("Try again", key=f"{prefix}_retry_{n}", use_container_width=True):
+            _new_liveness_attempt(prefix)
+            st.rerun()
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -171,31 +215,26 @@ def _show_face_preview(photo):
 def _log_in(user_id: int, username: str):
     st.session_state.user_id = user_id
     st.session_state.username = username
-    st.session_state.reg_samples = []
-    st.session_state.reg_for = ""
     st.rerun()
 
 
 def face_login_tab():
-    st.write("Look at the camera and BaonTrack will find your account.")
-    photo = st.camera_input("Face login", key=f"flogin_cam_{st.session_state.flogin_cam_key}")
-    if photo is not None:
-        _show_face_preview(photo)
-    if st.button("Log in with face", type="primary", disabled=photo is None, use_container_width=True):
-        embedding, problem = _embedding_from_photo(photo)
-        if problem:
-            st.error(problem)
-            return
-        raw, names = db.get_all_face_candidates(conn)
-        candidates = {uid: [face.embedding_from_bytes(b) for b in blobs] for uid, blobs in raw.items()}
-        user_id, score, status = face.identify(embedding, candidates)
-        if status == "ok":
-            _log_in(user_id, names[user_id])
-        elif status == "ambiguous":
-            st.error("Couldn't tell accounts apart — retake the photo in better light, or use PIN login.")
-        else:
-            st.session_state.flogin_cam_key += 1
-            st.error(f"No account matches this face (best similarity {score:.2f}). Create an account first, or retake the photo.")
+    st.write("Look at the camera and follow the instructions — BaonTrack will find your account.")
+    embeddings = liveness_capture("flogin")
+    if embeddings is None:
+        return
+    raw, names = db.get_all_face_candidates(conn)
+    candidates = {uid: [face.embedding_from_bytes(b) for b in blobs] for uid, blobs in raw.items()}
+    # Every frontal sample from the check has to point to the SAME account.
+    results = [face.identify(e, candidates) for e in embeddings[1:]]
+    ids = {uid for uid, _score, _status in results}
+    if len(ids) == 1 and results[0][2] == "ok":
+        _log_in(results[0][0], names[results[0][0]])
+    elif any(status == "ambiguous" for _u, _s, status in results):
+        _fail_attempt("flogin", "Couldn't tell accounts apart — try again in better light, or use Password Login.")
+    else:
+        best = max(score for _u, score, _s in results)
+        _fail_attempt("flogin", f"Liveness passed, but no account matches this face (best similarity {best:.2f}). Create an account first.")
 
 
 def face_register_tab():
@@ -208,9 +247,6 @@ def face_register_tab():
         "Biometric data is sensitive personal information under the Data Privacy Act of 2012.",
         key="reg_consent",
     )
-    if st.session_state.reg_for != username:      # username edited -> start the samples over
-        st.session_state.reg_samples = []
-        st.session_state.reg_for = username
     if not username or not password or not consent:
         st.info("Enter a username and password, and tick the consent box, to start the face step.")
         return
@@ -224,46 +260,22 @@ def face_register_tab():
         st.error("That username is already taken.")
         return
 
-    samples = st.session_state.reg_samples
-    st.progress(len(samples) / REGISTER_SAMPLES, text=f"Face samples: {len(samples)} of {REGISTER_SAMPLES}")
-    st.write(f"Take sample **{len(samples) + 1}** — change your angle a little each time. One face only, good light.")
-    photo = st.camera_input("Capture a sample", key=f"reg_cam_{st.session_state.reg_cam_key}")
-    if photo is None:
-        return
-    _show_face_preview(photo)
-    if not st.button("Save this sample", type="primary", use_container_width=True):
+    embeddings = liveness_capture("reg")
+    if embeddings is None:
         return
 
-    embedding, problem = _embedding_from_photo(photo)
-    if problem:
-        st.error(problem)
-        return
-    if not samples:
-        # first sample: refuse if this face already belongs to an account
-        raw, _names = db.get_all_face_candidates(conn)
-        cands = {uid: [face.embedding_from_bytes(b) for b in blobs] for uid, blobs in raw.items()}
-        _uid, score, status = face.identify(embedding, cands)
-        if status != "no_match":
-            st.error("This face is already registered to an account — use the Face Login tab.")
-            return
-    else:
-        # later samples must be the same person as the first one
-        first = face.embedding_from_bytes(samples[0])
-        if face.cosine_score(embedding, first) < face.MATCH_THRESHOLD:
-            st.error("That doesn't look like the same person as sample 1 — retake it.")
-            return
+    # Liveness passed. Refuse if this face already belongs to an account.
+    raw, _names = db.get_all_face_candidates(conn)
+    cands = {uid: [face.embedding_from_bytes(b) for b in blobs] for uid, blobs in raw.items()}
+    _uid, _score, status = face.identify(embeddings[1], cands)
+    if status != "no_match":
+        _fail_attempt("reg", "This face is already registered to an account — use the Face Login tab.")
 
-    samples.append(face.embedding_to_bytes(embedding))
-    st.session_state.reg_cam_key += 1
-    if len(samples) >= REGISTER_SAMPLES:
-        user_id = db.create_face_user(conn, username, samples, password)
-        if user_id:
-            _log_in(user_id, username)
-        else:
-            st.session_state.reg_samples = []
-            st.error("Couldn't create the account (username may have just been taken). Try again.")
+    user_id = db.create_face_user(conn, username, [face.embedding_to_bytes(e) for e in embeddings], password)
+    if user_id:
+        _log_in(user_id, username)
     else:
-        st.rerun()
+        _fail_attempt("reg", "Couldn't create the account (username may have just been taken). Try again.")
 
 
 def password_login_tab():
@@ -536,22 +548,24 @@ elif page == "Face ID":
     else:
         consent = st.checkbox("I agree to store my face template in BaonTrack for login verification.")
         if consent:
-            st.write(
-                f"Take **{RECOMMENDED_FACE_SAMPLES}** samples with slightly different angles/lighting "
-                f"(sample {n_samples + 1} of {RECOMMENDED_FACE_SAMPLES}+). One face only, good light, no hat/mask."
-            )
-            photo = st.camera_input("Capture a sample", key=f"enroll_cam_{st.session_state.enroll_cam_key}")
-            if photo is not None:
-                _show_face_preview(photo)
-                if st.button("Save this sample", type="primary", use_container_width=True):
-                    embedding, problem = _embedding_from_photo(photo)
-                    if problem:
-                        st.error(problem)
-                    else:
-                        db.add_face_embedding(conn, user_id, face.embedding_to_bytes(embedding))
-                        st.session_state.enroll_cam_key += 1  # fresh camera for the next sample
-                        st.session_state.enroll_msg = f"Sample saved ({n_samples + 1} enrolled)."
-                        st.rerun()
+            st.write("A short liveness check, then your face samples are saved automatically.")
+            embeddings = liveness_capture("enroll")
+            if embeddings is not None:
+                existing = _stored_embeddings(user_id)
+                raw, _names = db.get_all_face_candidates(conn)
+                others = {uid: [face.embedding_from_bytes(b) for b in blobs] for uid, blobs in raw.items() if uid != user_id}
+                _u, _sc, other_status = face.identify(embeddings[1], others)
+                if other_status != "no_match":
+                    _fail_attempt("enroll", "This face already belongs to a different account.")
+                elif existing and face.best_score(embeddings[1], existing) < face.MATCH_THRESHOLD:
+                    _fail_attempt("enroll", "This doesn't look like the face already enrolled on your account.")
+                else:
+                    room = MAX_FACE_SAMPLES - n_samples
+                    for e in embeddings[:room]:
+                        db.add_face_embedding(conn, user_id, face.embedding_to_bytes(e))
+                    st.session_state.enroll_msg = f"Liveness passed — {min(room, len(embeddings))} face sample(s) saved."
+                    _new_liveness_attempt("enroll")
+                    st.rerun()
 
     if n_samples and face_only:
         st.divider()
