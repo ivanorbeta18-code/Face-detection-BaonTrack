@@ -10,6 +10,7 @@ the same database file never see each other's data.
 """
 
 import hashlib
+import hmac
 import secrets
 import sqlite3
 from datetime import date, timedelta
@@ -51,7 +52,24 @@ def _hash_pin(username: str, pin: str) -> str:
     return hashlib.sha256(f"{username.lower()}:{pin}".encode()).hexdigest()
 
 
-MIN_PIN_LENGTH = 4
+MIN_PIN_LENGTH = 4          # legacy PIN accounts
+MIN_PASSWORD_LENGTH = 6     # new accounts
+
+
+def _hash_password(password: str) -> str:
+    """Salted PBKDF2 hash, stored as 'pbkdf2$<salt>$<digest>'. Much slower to
+    brute-force than the old single-round SHA-256 used for PINs."""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+    return f"pbkdf2${salt}${digest}"
+
+
+def _check_password(username: str, password: str, stored: str) -> bool:
+    if stored.startswith("pbkdf2$"):
+        _, salt, digest = stored.split("$")
+        candidate = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+        return hmac.compare_digest(candidate, digest)
+    return hmac.compare_digest(stored, _hash_pin(username, password))  # old accounts made before PBKDF2
 
 
 def create_user(conn, username: str, pin: str) -> int | None:
@@ -86,7 +104,7 @@ def verify_user(conn, username: str, pin: str) -> int | None:
     if row is None:
         return None
     user_id, pin_hash = row
-    return user_id if pin_hash == _hash_pin(username, pin) else None
+    return user_id if _check_password(username, pin, pin_hash) else None
 
 
 # ---------------------------------------------------------------------------
@@ -212,17 +230,18 @@ def username_taken(conn, username: str) -> bool:
     ).fetchone() is not None
 
 
-def create_face_user(conn, username: str, embeddings: list[bytes]) -> int | None:
-    """Creates an account whose only credential is the face. The PIN column is
-    filled with a random secret nobody knows, so PIN login can never work for it.
-    Returns the new user id, or None if the username is empty/taken."""
+def create_face_user(conn, username: str, embeddings: list[bytes], password: str | None = None) -> int | None:
+    """Creates an account together with its face samples, in one transaction.
+    With a password: username+password login AND face login both work.
+    Without one: face-only account (the password column gets a random secret
+    nobody knows). Returns the new user id, or None if the username is empty/taken."""
     username = username.strip()
     if not username or not embeddings or username_taken(conn, username):
         return None
     try:
         cur = conn.execute(
-            "INSERT INTO users (username, pin_hash, face_only) VALUES (?, ?, 1)",
-            (username, _hash_pin(username, secrets.token_hex(32))),
+            "INSERT INTO users (username, pin_hash, face_only) VALUES (?, ?, ?)",
+            (username, _hash_password(password or secrets.token_hex(32)), 0 if password else 1),
         )
         user_id = cur.lastrowid
         conn.executemany(
@@ -251,3 +270,12 @@ def get_all_face_candidates(conn) -> tuple[dict, dict]:
         embs.setdefault(uid, []).append(blob)
         names[uid] = uname
     return embs, names
+
+
+def set_password(conn, user_id: int, password: str) -> bool:
+    """Gives a face-only (or any) account a password. Returns False if too short."""
+    if not password or len(password) < MIN_PASSWORD_LENGTH:
+        return False
+    conn.execute("UPDATE users SET pin_hash=?, face_only=0 WHERE id=?", (_hash_password(password), user_id))
+    conn.commit()
+    return True
